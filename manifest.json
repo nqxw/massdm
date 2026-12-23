@@ -1,0 +1,16 @@
+{
+  "name": "massdm",
+  "description": "massdm 1.2.0 \u2014 fade massdm for Endcord. dms/friends/gcs/both/all/ids, exclude, dmstats, fade pacing, 429 stop. modifyself DiscordDesktop headers.",
+  "authors": [
+    {
+      "name": "sy",
+      "id": "0"
+    }
+  ],
+  "main": "index.js",
+  "vendetta": {
+    "icon": "ic_message_24px"
+  },
+  "version": "1.2.0",
+  "hash": "a0f588062b1fded3f56c761d908527284cd8476bb50f5a62d0969c692827b1cd"
+}
