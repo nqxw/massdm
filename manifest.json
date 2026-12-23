@@ -1,6 +1,6 @@
 {
   "name": "massdm",
-  "description": "massdm 1.2.0 \u2014 fade massdm for Endcord. dms/friends/gcs/both/all/ids, exclude, dmstats, fade pacing, 429 stop. modifyself DiscordDesktop headers.",
+  "description": "massdm 1.3.0 \u2014 stop interrupts sleep; 403/400 skip not abort; delay honored; modifyself DiscordDesktop headers.",
   "authors": [
     {
       "name": "sy",
@@ -11,6 +11,6 @@
   "vendetta": {
     "icon": "ic_message_24px"
   },
-  "version": "1.2.0",
-  "hash": "a0f588062b1fded3f56c761d908527284cd8476bb50f5a62d0969c692827b1cd"
+  "version": "1.3.0",
+  "hash": "11fe80c5ed9c47f32992882212680e2c58a8640dd3cb6fc53d581a378903a8b1"
 }

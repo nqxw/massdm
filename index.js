@@ -1,8 +1,10 @@
 (() => {
 /**
- * massdm 1.2.0 — Endcord / Revenge / Bunny
- * Fade cogs/mass.py massdm surface.
- * Headers: modifyself DiscordDesktop (Chrome 156.0.8078.80 / Electron 42.11.11).
+ * massdm 1.3.0 — Endcord / Revenge / Bunny
+ * Fade massdm: scopes, exclude, ids, pacing.
+ * 1.3: stop actually interrupts sleeps; 403/400 skip user (not full abort);
+ * delay honored; MessageActions fallthrough; softer fail threshold.
+ * Headers: modifyself DiscordDesktop Chrome 156 / Electron 42.11.11.
  */
   const storage = vendetta.plugin.storage;
   const logger = vendetta.logger;
@@ -37,9 +39,9 @@
 
   let running = false;
   let abortFlag = false;
-  let stats = { sent: 0, fail: 0, total: 0, status: "idle", last: "" };
+  let sleepResolve = null;
+  let stats = { sent: 0, fail: 0, skip: 0, total: 0, status: "idle", last: "" };
 
-  /* ---------- modifyself DiscordDesktop ---------- */
   const BUILD = 676376;
   const DISCORD_VER = "1.0.9266";
   const CHROME_FULL = "156.0.8078.80";
@@ -125,15 +127,9 @@
       const t = Auth?.getToken?.();
       if (t && String(t).length > 20) return String(t);
     } catch (_) {}
-    try {
-      const HTTP = fbp("getToken", "setToken");
-      const t = HTTP?.getToken?.();
-      if (t && String(t).length > 20) return String(t);
-    } catch (_) {}
     return null;
   };
 
-  /* ---------- settings helpers ---------- */
   const get = (k, d) => {
     try {
       const v = storage[k];
@@ -145,8 +141,8 @@
   const scope = () => String(get("scope", "dms")).toLowerCase().trim();
   const message = () => String(get("message", ""));
   const delayBase = () => {
-    const n = Number(get("delaySec", "2.5"));
-    if (!isFinite(n) || n < 0.8) return 2.5;
+    const n = Number(get("delaySec", "1.5"));
+    if (!isFinite(n) || n < 0.5) return 0.5;
     return Math.min(30, n);
   };
   const parseExclude = () => {
@@ -154,10 +150,11 @@
     try {
       const raw = get("excludeIds", "[]");
       const arr = typeof raw === "string" ? JSON.parse(raw) : raw;
-      if (Array.isArray(arr)) arr.forEach((x) => {
-        const id = String(x).trim();
-        if (id) o[id] = true;
-      });
+      if (Array.isArray(arr))
+        arr.forEach((x) => {
+          const id = String(x).trim();
+          if (id) o[id] = true;
+        });
     } catch (_) {}
     return o;
   };
@@ -174,7 +171,37 @@
     });
     return ids;
   };
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  /** Cancellable sleep — Stop wakes it immediately */
+  const sleep = (ms) =>
+    new Promise((resolve) => {
+      if (abortFlag) {
+        resolve();
+        return;
+      }
+      sleepResolve = resolve;
+      const t = setTimeout(() => {
+        if (sleepResolve === resolve) sleepResolve = null;
+        resolve();
+      }, ms);
+      // store timer so stop can clear
+      sleepResolve._timer = t;
+      sleepResolve._self = resolve;
+    });
+
+  const wakeSleep = () => {
+    if (sleepResolve) {
+      try {
+        if (sleepResolve._timer) clearTimeout(sleepResolve._timer);
+      } catch (_) {}
+      const r = sleepResolve;
+      sleepResolve = null;
+      try {
+        r();
+      } catch (_) {}
+    }
+  };
+
   const jitter = (a, b) => a + Math.random() * (b - a);
   const shuffle = (arr) => {
     const a = arr.slice();
@@ -185,7 +212,6 @@
     return a;
   };
 
-  /* ---------- Endcord channel / friend discovery ---------- */
   const listPrivateChannels = () => {
     const out = [];
     const seen = {};
@@ -282,10 +308,8 @@
 
     if (["dms", "dm", "both", "all", "everyone"].includes(sc)) {
       pcs.forEach((ch) => {
-        const t = channelType(ch);
-        if (t === 3) return;
+        if (channelType(ch) === 3) return;
         const uid = dmRecipientId(ch);
-        if (t !== 1 && t !== 0 && t !== -1 && !uid) return;
         add("dm", uid, ch.id, uid || String(ch.id));
       });
     }
@@ -339,10 +363,8 @@
     };
   };
 
-  /* ---------- send path ---------- */
   const apiPost = async (path, body, token) => {
     const headers = massHeaders(token);
-    // Endcord / Discord HTTP module
     try {
       const API = fbp("post", "get", "put") || fbp("post", "get");
       if (API?.post) {
@@ -354,7 +376,9 @@
         }
       }
     } catch (_) {}
-    const url = path.startsWith("http") ? path : `https://discord.com/api/v9${path.startsWith("/") ? path : `/${path}`}`;
+    const url = path.startsWith("http")
+      ? path
+      : `https://discord.com/api/v9${path.startsWith("/") ? path : `/${path}`}`;
     try {
       const r = await fetch(url, { method: "POST", headers, body: JSON.stringify(body) });
       let b = null;
@@ -380,27 +404,35 @@
           const w = open.body?.retry_after || open.body?.retryAfter || 4;
           return { ok: false, ratelimit: true, wait: Number(w) || 4 };
         }
+        if (open.status === 401) return { ok: false, fatal: true, status: 401 };
+        if (open.status === 400 || open.status === 403) return { ok: false, skip: true, status: open.status };
         if (open.status !== 200 && open.status !== 201) return { ok: false, status: open.status };
         cid = open.body?.id;
         if (!cid) return { ok: false, status: open.status };
       }
       if (!cid) return { ok: false, status: 0 };
 
-      // prefer MessageActions when channel already open (native path)
-      try {
-        const MA = fbp("sendMessage", "receiveMessage") || fbp("sendMessage");
-        if (MA?.sendMessage && target.channelId) {
-          await MA.sendMessage(String(cid), { content: String(text) });
-          return { ok: true };
+      // MessageActions only as attempt — always fall through on throw
+      if (target.channelId) {
+        try {
+          const MA = fbp("sendMessage", "receiveMessage") || fbp("sendMessage");
+          if (MA?.sendMessage) {
+            const ret = MA.sendMessage(String(cid), { content: String(text) });
+            if (ret && typeof ret.then === "function") await ret;
+            return { ok: true };
+          }
+        } catch (_) {
+          /* fall through to REST */
         }
-      } catch (_) {}
+      }
 
       const msg = await sendMsg(token, cid, text);
       if (msg.status === 429) {
         const w = msg.body?.retry_after || msg.body?.retryAfter || 8;
         return { ok: false, ratelimit: true, wait: Number(w) || 8 };
       }
-      if ([400, 401, 403].includes(msg.status)) return { ok: false, fatal: true, status: msg.status };
+      if (msg.status === 401) return { ok: false, fatal: true, status: 401 };
+      if (msg.status === 400 || msg.status === 403) return { ok: false, skip: true, status: msg.status };
       if (msg.status === 200 || msg.status === 201) return { ok: true };
       return { ok: false, status: msg.status };
     } catch (e) {
@@ -421,79 +453,98 @@
 
     running = true;
     abortFlag = false;
-    stats = { sent: 0, fail: 0, total: targets.length, status: "running", last: "" };
+    stats = { sent: 0, fail: 0, skip: 0, total: targets.length, status: "running", last: "" };
     toast(`massdm ${sc} → ${targets.length}`);
 
     const order = shuffle(targets);
     let consecutiveFail = 0;
-    let base = delayBase();
-    if (opts.fast) base = Math.min(base, 1.6);
+    const base = opts.fast ? Math.min(delayBase(), 1.0) : delayBase();
 
     for (let i = 0; i < order.length; i++) {
       if (abortFlag) {
         stats.status = "aborted";
         break;
       }
-      if (consecutiveFail >= 25) {
+      // only hard-stop after many *real* fails (not skips)
+      if (consecutiveFail >= 40) {
         stats.status = "stopped_fails";
-        toast("stopped · 25 fails in a row");
+        toast("stopped · too many fails");
         break;
       }
       stats.last = order[i].label;
       const r = await sendOne(token, order[i], text);
+      if (abortFlag) {
+        stats.status = "aborted";
+        break;
+      }
+
       if (r.ok) {
         stats.sent++;
         consecutiveFail = 0;
+      } else if (r.skip) {
+        stats.skip++;
+        // blocked / closed DM — skip, do not kill the run
+        consecutiveFail = 0;
+      } else if (r.ratelimit) {
+        stats.fail++;
+        stats.status = "ratelimit";
+        toast("429 · abort");
+        abortFlag = true;
+        await sleep(Math.min(90, (Number(r.wait) || 8) + 2) * 1000);
+        break;
+      } else if (r.fatal) {
+        stats.fail++;
+        stats.status = `fatal_${r.status}`;
+        toast(`fatal ${r.status} · stop`);
+        abortFlag = true;
+        break;
       } else {
         stats.fail++;
         consecutiveFail++;
-        if (r.ratelimit) {
-          stats.status = "ratelimit";
-          toast("429 · abort");
-          abortFlag = true;
-          await sleep(Math.min(90, (Number(r.wait) || 8) + 2) * 1000);
-          break;
-        }
-        if (r.fatal) {
-          stats.status = `fatal_${r.status}`;
-          toast(`fatal ${r.status} · stop`);
-          abortFlag = true;
-          break;
-        }
-        await sleep((base + jitter(1, 3)) * 1000);
+        await sleep((base + jitter(0.5, 1.5)) * 1000);
       }
-      let gap =
-        stats.sent > 0 && stats.sent % 2 === 0
-          ? 8 + jitter(0.3, 1.2)
-          : Math.max(0.8, base * 0.4) + jitter(0.2, 0.6);
-      if (opts.fast) gap = Math.max(0.9, gap * 0.55);
+
+      if (abortFlag) {
+        stats.status = "aborted";
+        break;
+      }
+
+      // gap respects user delay — light jitter, optional longer rest every 5 sends (not 2)
+      let gap = base + jitter(0.15, 0.45);
+      if (!opts.fast && stats.sent > 0 && stats.sent % 5 === 0) {
+        gap = Math.max(gap, base * 2 + jitter(0.3, 1.0));
+      }
       await sleep(gap * 1000);
     }
+
     if (stats.status === "running") stats.status = "done";
     running = false;
-    toast(`done ${stats.sent}/${stats.total} fail ${stats.fail}`);
+    sleepResolve = null;
+    toast(`done ${stats.sent}/${stats.total} fail ${stats.fail} skip ${stats.skip}`);
     log(JSON.stringify(stats));
   };
 
   const stopMassdm = () => {
-    if (!running) return toast("not running");
     abortFlag = true;
-    toast("abort");
+    wakeSleep();
+    if (!running) toast("not running");
+    else toast("stopping…");
   };
 
   const onLoad = () => {
     try {
       if (storage.scope == null) storage.scope = "dms";
       if (storage.message == null) storage.message = "";
-      if (storage.delaySec == null) storage.delaySec = "2.5";
+      if (storage.delaySec == null) storage.delaySec = "1.5";
       if (storage.excludeIds == null) storage.excludeIds = "[]";
       if (storage.idList == null) storage.idList = "";
     } catch (_) {}
-    log("1.2 ready");
-    toast("massdm 1.2");
+    log("1.3 ready");
+    toast("massdm 1.3");
   };
   const onUnload = () => {
     abortFlag = true;
+    wakeSleep();
     running = false;
   };
 
@@ -505,7 +556,7 @@
       if (!React?.createElement) return null;
       const Forms = fbp("FormSection", "FormRow", "FormInput") || {};
       const { FormSection, FormInput } = Forms;
-      const { useState } = React;
+      const { useState, useEffect } = React;
       const Touch = RN.TouchableOpacity || RN.Pressable || "View";
 
       const Field = (label, key, ph, multi) => {
@@ -546,6 +597,7 @@
           Touch,
           {
             onPress: fn,
+            activeOpacity: 0.7,
             style: {
               backgroundColor: color || "#5865f2",
               marginHorizontal: 10,
@@ -565,29 +617,35 @@
         );
 
       const [tick, setTick] = useState(0);
-      const bump = () => setTick(tick + 1);
+      useEffect(() => {
+        if (!running) return;
+        const id = setInterval(() => setTick((x) => x + 1), 500);
+        return () => clearInterval(id);
+      }, [running, tick]);
+
+      const bump = () => setTick((x) => x + 1);
       const st = dmStats();
 
       const kids = [
         Field("Message", "message", "text to send", true),
         Field("Scope", "scope", "dms | friends | gcs | both | all | ids", false),
-        Field("Base delay (sec)", "delaySec", "2.5", false),
+        Field("Delay seconds", "delaySec", "1.5  (min 0.5)", false),
         Field("Exclude IDs JSON", "excludeIds", '["123"]', true),
         Field("ID list (scope=ids)", "idList", "ids comma or newline", true),
         Line(
-          `status ${stats.status} · sent ${stats.sent}/${stats.total} · fail ${stats.fail}` +
+          `status ${stats.status} · sent ${stats.sent}/${stats.total} · fail ${stats.fail} · skip ${stats.skip}` +
             (stats.last ? ` · last ${stats.last}` : ""),
           "#9cf"
         ),
         Line(`dms ${st.dms} · gcs ${st.gcs} · friends ${st.friends} · exclude ${st.exclude}`, "#7a7"),
-        Btn(running ? "Running…" : "Start massdm", "#5865f2", () => {
+        Btn(running ? "Running… (tap Stop)" : "Start massdm", running ? "#4e5058" : "#5865f2", () => {
           if (running) return;
-          runMassdm({ scope: scope(), text: message(), fast: false }).then(bump);
+          runMassdm({ scope: scope(), text: message(), fast: false }).finally(bump);
           bump();
         }),
-        Btn("Start massdmfast", "#3ba55d", () => {
+        Btn("Start massdmfast", running ? "#4e5058" : "#3ba55d", () => {
           if (running) return;
-          runMassdm({ scope: scope(), text: message(), fast: true }).then(bump);
+          runMassdm({ scope: scope(), text: message(), fast: true }).finally(bump);
           bump();
         }),
         Btn("Stop", "#ed4245", () => {
@@ -595,12 +653,12 @@
           bump();
         }),
         Btn("Preview count", "#4e5058", () => toast(`${scope()} → ${collectTargets(scope()).length}`)),
-        Line(`DiscordDesktop · Chrome ${CHROME_FULL} · Electron ${ELECTRON} · build ${BUILD}`, "#555"),
-        Line("Fade pacing · 429 / 25-fail stop · RestAPI → fetch · MessageActions when open", "#555"),
+        Line(`DiscordDesktop · Chrome ${CHROME_FULL} · Electron ${ELECTRON}`, "#555"),
+        Line("Stop wakes sleep · 403/400 skip · 401/429 abort · delay honored", "#555"),
       ];
 
       const body = FormSection
-        ? React.createElement(FormSection, { title: "massdm 1.2.0" }, kids)
+        ? React.createElement(FormSection, { title: "massdm 1.3.0" }, kids)
         : React.createElement(React.Fragment, null, kids);
       if (RN?.ScrollView)
         return React.createElement(
